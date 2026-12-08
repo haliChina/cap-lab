@@ -1,7 +1,7 @@
 // Mini-browser: enough of a DOM/window surface to execute Cap's generated
 // instrumentation program outside a browser (Node + node:vm).
-import vm from "node:vm";
 import zlib from "node:zlib";
+import { Worker } from "node:worker_threads";
 
 const SETUP = `
 (function () {
@@ -96,8 +96,10 @@ const SETUP = `
   })) {
     Object.defineProperty(Navigator.prototype, k, { get: () => v, configurable: true });
   }
+  const permissionsProto = {};
+  nativeFn(permissionsProto, "query");
   Object.defineProperty(Navigator.prototype, "permissions", {
-    value: { query: nativeFn(Object.prototype, "query") }, configurable: true,
+    value: Object.create(permissionsProto), configurable: true,
   });
   // the vm's own eval must stringify like native code
   NATIVE.add(eval);
@@ -131,41 +133,80 @@ const SETUP = `
   globalThis.navigator = nav; globalThis.document = doc; globalThis.screen = win.screen;
   globalThis.outerWidth = win.outerWidth; globalThis.outerHeight = win.outerHeight;
   globalThis.innerWidth = win.innerWidth; globalThis.innerHeight = win.innerHeight;
-  globalThis.parent = win.parent; globalThis.top = win;
+  globalThis.parent = win.parent; globalThis.top = globalThis;
+  globalThis.chrome = win.chrome;
   for (const k of ["HTMLElement", "Navigator", "Document", "Window", "Node", "EventTarget",
                    "CustomEvent", "WebGLRenderingContext", "HTMLCanvasElement", "CanvasRenderingContext2D"]) {
     globalThis[k] = eval(k);
   }
 })();`;
 
-const VM_OPTS = { filename: "https://trycap.dev/cap-instr.js" };
+// The generated program runs in a worker thread: vm timeouts only bound
+// synchronous execution, so an async infinite loop in the blob would
+// otherwise hang the host process forever. The worker can be terminated.
+const WORKER_SRC = `
+import vm from "node:vm";
+import { parentPort, workerData } from "node:worker_threads";
+const SETUP = ${JSON.stringify(SETUP)};
+const opts = { filename: "https://trycap.dev/cap-instr.js", timeout: 5000 };
+try {
+  const ctx = vm.createContext({});
+  vm.runInContext(SETUP, ctx, opts);
+  vm.runInContext(workerData.src, ctx, opts);
+  const onload = vm.runInContext("window.onload()", ctx, opts);
+  await Promise.resolve(onload);
+  parentPort.postMessage({
+    result: vm.runInContext("globalThis.__posted && globalThis.__posted.result", ctx) ?? null,
+    failed: vm.runInContext("globalThis.__fail || []", ctx),
+  });
+} catch (e) {
+  parentPort.postMessage({ error: String(e?.message || e) });
+}
+`;
+
+function decodeBlob(blob) {
+  if (typeof blob !== "string" || !blob) throw new Error("instrumentation blob missing");
+  return zlib.inflateRawSync(Buffer.from(blob, "base64")).toString("utf8");
+}
+
+function execute(src, timeoutMs = 10_000) {
+  return new Promise((resolve, reject) => {
+    const w = new Worker(new URL(`data:text/javascript,${encodeURIComponent(WORKER_SRC)}`), {
+      workerData: { src },
+    });
+    let settled = false;
+    const done = (fn, v) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      w.terminate().catch(() => {});
+      fn(v);
+    };
+    const timer = setTimeout(
+      () => done(reject, new Error(`instrumentation timed out after ${timeoutMs}ms`)),
+      timeoutMs,
+    );
+    w.once("message", (m) => (m.error ? done(reject, new Error(m.error)) : done(resolve, m)));
+    w.once("error", (e) => done(reject, e));
+    w.once("exit", (code) => done(reject, new Error(`instrumentation worker exited with code ${code}`)));
+  });
+}
 
 // blob -> { i, state, p, ts } exactly like the widget produces, or throws
-export function runInstrumentation(blob) {
-  const src = zlib.inflateRawSync(Buffer.from(blob, "base64")).toString("utf8");
-  const ctx = vm.createContext({});
-  vm.runInContext(SETUP, ctx, VM_OPTS);
-  vm.runInContext(src, ctx, VM_OPTS);
-  return vm.runInContext("window.onload()", VM_OPTS && ctx, VM_OPTS).then(
-    () => vm.runInContext("globalThis.__posted && globalThis.__posted.result", ctx),
-  );
+export async function runInstrumentation(blob, { timeoutMs } = {}) {
+  const { result } = await execute(decodeBlob(blob), timeoutMs);
+  return result;
 }
 
 // same input, but reports why the program bailed out instead of silently returning
-export function runInstrumentationDebug(blob) {
-  const raw = zlib.inflateRawSync(Buffer.from(blob, "base64")).toString("utf8");
+export async function runInstrumentationDebug(blob, { timeoutMs } = {}) {
+  const raw = decodeBlob(blob);
   const pieces = raw.split("return null");
   let idx = 0;
   const src = pieces
     .map((p, i) => (i === pieces.length - 1 ? p : p + `(globalThis.__fail=(globalThis.__fail||[]),globalThis.__fail.push(${idx++}),null)`))
     .join("");
   const snippets = pieces.map((p) => p.slice(-160).replace(/\s+/g, " "));
-  const ctx = vm.createContext({});
-  vm.runInContext(SETUP, ctx, VM_OPTS);
-  vm.runInContext(src, ctx, VM_OPTS);
-  return vm.runInContext("window.onload()", ctx, VM_OPTS).then(() => ({
-    result: vm.runInContext("globalThis.__posted && globalThis.__posted.result", ctx),
-    failed: vm.runInContext("globalThis.__fail || []", ctx),
-    snippets,
-  }));
+  const { result, failed } = await execute(src, timeoutMs);
+  return { result, failed, snippets };
 }

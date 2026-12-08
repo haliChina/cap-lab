@@ -22,7 +22,7 @@ challenge token 是 HS256 JWT，载荷 `{ n, c, s, d, exp, iat, sk? }`。
 
 ```
 tokenFnv = fnv1a(token)                       // 32 位 FNV-1a
-saltSeed = fnv1aResume(tokenFnv, String(i+1)) // i 从 1 开始
+saltSeed = fnv1aResume(tokenFnv, String(i+1)) // i 为 0 起的挑战下标，seed 用 i+1
 target   = prngFromHash(fnv1aResume(saltSeed, "d"), d)   // xorshift32 PRNG
 salt     = prngFromHash(saltSeed, s)
 找 n 使 sha256(salt + n) 的十六进制前 d 位 == target

@@ -97,14 +97,16 @@
         btn.disabled = true;
         show("", "running…");
         try {
-          const r = await (await fetch("/api/run", { method: "POST" })).json();
-          if (r.error) {
-            show("bad", "ERROR " + r.error);
-          } else if (r.ok) {
+          const resp = await fetch("/api/run", { method: "POST" });
+          const r = await resp.json();
+          if (r.ok) {
             show("ok", `PASS · ${ms(r.ms)} · ${num(r.hashes)} hashes` +
-              (r.siteverify ? ` · siteverify ${r.siteverify}` : ""));
-          } else {
+              (r.siteverify !== null && r.siteverify !== undefined ? ` · siteverify ${r.siteverify}` : ""));
+          } else if (r.stats) {
+            // a completed run that failed verification
             show("bad", `FAIL · ${r.status} · ${r.error || ""}`);
+          } else {
+            show("bad", "ERROR " + (r.error || resp.status));
           }
           tally.textContent = tallyText(r.stats);
         } catch (e) {

@@ -21,7 +21,11 @@ import { getToken } from "../oneclick.mjs";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const LOG = path.join(HERE, "results.jsonl");
 const TARGET = path.join(HERE, "target.json");
-const PORT = Number(process.env.PORT || 3011);
+const PORT = Number(process.env.FEEDBACK_PORT || process.env.PORT || 3011);
+if (!Number.isSafeInteger(PORT) || PORT < 1 || PORT > 65535) {
+  throw new Error(`invalid port: ${process.env.FEEDBACK_PORT || process.env.PORT}`);
+}
+const HOST = process.env.FEEDBACK_HOST || "127.0.0.1";
 const BASE = process.env.CAP_BASE || "http://127.0.0.1:3010";
 const ADMIN = process.env.ADMIN_KEY;
 if (!ADMIN) throw new Error("set ADMIN_KEY to your instance admin key");
@@ -41,37 +45,67 @@ if (!SITE_KEY && fs.existsSync(TARGET)) {
   } catch {}
 }
 
-async function ensureKey() {
-  if (SITE_KEY) return;
-  const auth = await adminAuth(BASE, ADMIN);
-  const call = api(BASE, auth);
-  const created = await call("POST", "/server/keys", {
-    name: "feedback-demo",
-    protocol: "hashwx",
-    hashwxDifficulty: 1_000_000,
-    instrumentation: true,
-    blockAutomatedBrowsers: true,
-  });
-  if (created.status !== 200) throw new Error(`key create failed: ${created.status}`);
-  SITE_KEY = created.data.siteKey;
-  SECRET_KEY = created.data.secretKey;
-  CONFIG = "strict (hashwx 1M + instrumentation + blockAutomatedBrowsers)";
-  fs.writeFileSync(TARGET, JSON.stringify({ siteKey: SITE_KEY, secretKey: SECRET_KEY, config: CONFIG }));
-  console.log(`[feedback] created site key ${SITE_KEY}`);
+let ensureKeyPromise = null;
+function ensureKey() {
+  if (SITE_KEY) return Promise.resolve();
+  // concurrent POST /api/run must not each mint their own key
+  if (!ensureKeyPromise) {
+    ensureKeyPromise = (async () => {
+      const auth = await adminAuth(BASE, ADMIN);
+      const call = api(BASE, auth);
+      const cfg = {
+        protocol: "hashwx",
+        hashwxDifficulty: 1_000_000,
+        instrumentation: true,
+        blockAutomatedBrowsers: true,
+      };
+      const created = await call("POST", "/server/keys", { name: "feedback-demo", ...cfg });
+      if (!created.data?.siteKey) throw new Error(`key create failed: ${created.status}`);
+      // some fields are only honoured on the config route
+      const patched = await call("PUT", `/server/keys/${created.data.siteKey}/config`, cfg);
+      if (patched.status !== 200) {
+        await call("DELETE", `/server/keys/${created.data.siteKey}`).catch(() => {});
+        throw new Error(`key config failed: ${patched.status} for ${created.data.siteKey}`);
+      }
+      SITE_KEY = created.data.siteKey;
+      SECRET_KEY = created.data.secretKey;
+      CONFIG = "strict (hashwx 1M + instrumentation + blockAutomatedBrowsers)";
+      fs.writeFileSync(
+        TARGET,
+        JSON.stringify({ siteKey: SITE_KEY, secretKey: SECRET_KEY, config: CONFIG }),
+        { mode: 0o600 },
+      );
+      fs.chmodSync(TARGET, 0o600); // mode only applies on creation
+      console.log(`[feedback] created site key ${SITE_KEY}`);
+    })().catch((e) => {
+      ensureKeyPromise = null;
+      throw e;
+    });
+  }
+  return ensureKeyPromise;
 }
 
 function record(entry) {
   fs.appendFileSync(LOG, JSON.stringify(entry) + "\n");
 }
 
-function recent(limit = 20) {
+function readRecords() {
   if (!fs.existsSync(LOG)) return [];
-  const lines = fs.readFileSync(LOG, "utf8").trim().split("\n").filter(Boolean);
-  return lines.slice(-limit).map((l) => JSON.parse(l)).reverse();
+  const out = [];
+  for (const line of fs.readFileSync(LOG, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    try { out.push(JSON.parse(line)); } catch { /* skip a half-written line */ }
+  }
+  return out;
+}
+
+function recent(limit = 20) {
+  const n = Number.isSafeInteger(limit) ? Math.min(Math.max(limit, 1), 1000) : 20;
+  return readRecords().slice(-n).reverse();
 }
 
 function stats() {
-  const all = recent(100000);
+  const all = readRecords();
   const ok = all.filter((r) => r.ok);
   const avg = (xs, f) => (xs.length ? Math.round(xs.reduce((a, b) => a + f(b), 0) / xs.length) : null);
   return {
@@ -79,14 +113,19 @@ function stats() {
     passed: ok.length,
     failed: all.length - ok.length,
     avgMs: avg(ok, (r) => r.ms),
-    avgHashes: avg(ok, (r) => r.hashes),
+    avgHashes: avg(ok, (r) => r.hashes || 0),
   };
 }
 
 async function runOnce() {
   await ensureKey();
   const t0 = Date.now();
-  const r = await getToken(BASE, SITE_KEY, { secretKey: SECRET_KEY });
+  let r;
+  try {
+    r = await getToken(BASE, SITE_KEY, { secretKey: SECRET_KEY });
+  } catch (e) {
+    r = { ok: false, stage: "network", status: 0, hashes: [], data: String(e?.message || e) };
+  }
   const hashes = (r.hashes || []).reduce((a, b) => a + (b || 0), 0);
   const entry = {
     ts: new Date().toISOString(),
@@ -97,7 +136,7 @@ async function runOnce() {
     hashes,
     status: r.status ?? null,
     error: r.ok ? null : JSON.stringify(r.data ?? r.stage ?? r).slice(0, 160),
-    protos: r.protos ?? r.challenges ?? null,
+    protos: r.protos ?? null,
     instrumentation: r.instrProduced ?? null,
     siteverify: r.siteverify?.success ?? null,
   };
@@ -113,6 +152,7 @@ const json = (res, code, body) => {
   res.end(JSON.stringify(body));
 }
 
+let running = false;
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
   try {
@@ -122,8 +162,14 @@ const server = http.createServer(async (req, res) => {
       return res.end(html);
     }
     if (req.method === "POST" && url.pathname === "/api/run") {
-      const entry = await runOnce();
-      return json(res, 200, { ...entry, stats: stats() });
+      if (running) return json(res, 409, { error: "a run is already in progress" });
+      running = true;
+      try {
+        const entry = await runOnce();
+        return json(res, 200, { ...entry, stats: stats() });
+      } finally {
+        running = false;
+      }
     }
     if (req.method === "GET" && url.pathname === "/api/logs") {
       return json(res, 200, { records: recent(Number(url.searchParams.get("limit") || 20)) });
@@ -137,6 +183,10 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`[feedback] http://0.0.0.0:${PORT}  target=${BASE}  log=${LOG}`);
+server.on("error", (e) => {
+  console.error(`[feedback] listen failed: ${e.message}`);
+  process.exit(1);
+});
+server.listen(PORT, HOST, () => {
+  console.log(`[feedback] http://${HOST}:${PORT}  target=${BASE}  log=${LOG}`);
 });

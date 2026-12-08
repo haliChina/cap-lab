@@ -9,7 +9,7 @@
 cd cap/standalone
 npm install                       # 见下方「bun 的坑」
 ADMIN_KEY=<至少 12 位> REDIS_URL=redis://127.0.0.1:6379 \
-  SERVER_PORT=3010 SERVER_HOSTNAME=0.0.0.0 \
+  SERVER_PORT=3010 SERVER_HOSTNAME=127.0.0.1 \
   bun run ./src/index.js
 ```
 
@@ -59,7 +59,7 @@ SyntaxError: Export named 'Elysia' not found in module '.../dist/.l2s..l2s.index
 | `GET /public/*` | 静态页（tester 页面在 `/public/tester.html`，且需要先登录拿 cookie） |
 
 鉴权头是 `Authorization: Bearer base64(JSON{token, hash})`——不是裸 token；
-从 `/auth/login` 的返回里拼。
+从 `/auth/login` 返回的 `session_token` / `hashed_token` 拼。
 
 `POST /keys` 这种猜出来的路径会落到 `/:siteKey?/siteverify` 上并返回 500，看起来像服务端坏了。
 

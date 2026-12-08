@@ -2,7 +2,7 @@
 
 所有数字来自本机实测（ARM64 容器、Node 22、`os.availableParallelism()` = 8、内嵌 wasm）。
 对照组是 Cap 自己的默认预设：`hashwx 1M + instrumentation + blockAutomatedBrowsers`，
-一个 token = 4 个 hashwx 挑战，每个期望命中 250,000 次，共约 100 万次哈希。
+一个 token = 4 个 hashwx 挑战，每个期望需要 250,000 次哈希才命中一次，共约 100 万次哈希。
 
 ## 总览
 
@@ -11,6 +11,10 @@
 | 基线（一挑战一 worker，解释内核） | 15.5-17.8 s | 3.37 | 202 | ~1.0 M |
 | **共享队列 + 编译内核** | **2.13 s** | **28.2** | **1,692** | ~210 K |
 | 最低难度（hashwx 50k，基线路径） | 0.60 s | 50.2 | 3,011 | ~100 K |
+
+注：上表 210 K hashes/token 是旧版 solve-fast 只计命中 worker 自身哈希数的下限，
+不是全池总量（已修复为全池计数，历史数字未重测）；50.2/分对应约 1.20 s/token 的
+整链路周期，与 0.60 s 的求解耗时口径不同，原记录未注明差额来源。
 
 ## 有效的优化：Cap 自己的编译内核（5.63x）
 
@@ -76,7 +80,8 @@ worker 领同一个挑战的不同块，谁先撞上谁赢。结果：每 token 
 | 常驻 worker 池（复用 wasm 实例） | 省掉每 token 的 wasm 编译 | 无可测差异 | 中性 |
 | i64 参数改传 Number 减少 BigInt 分配 | 降分配压力 | `Cannot convert 0 to a BigInt` | 引擎不允许 |
 
-微基准见 `tools/bench-inner.mjs`：
+微基准见 `tools/bench-inner.mjs`（与上表 bench-honest 的条件不同：有 warmup、
+随机挑战、命中即停的旧版口径，44,734 与 30,899 不可直接互比）：
 
 ```
 a) core.hashwxHash (make/nonce)          44734 hashes/s
@@ -101,5 +106,6 @@ c) make/block + signed + Number          TypeError (Node 不允许)
 
 ## 一句话
 
-服务端真正花的不是"你的算力差"，而是**它自己选的难度旋钮**。客户端能拿到的优化空间大约 10 倍，
+服务端真正花的不是"你的算力差"，而是**它自己选的难度旋钮**。客户端能拿到的优化空间大约 7–8 倍
+（15.5–17.8 s → 2.13 s/token），
 这个系数会同时削弱"提高难度"这根杠杆的定价能力。

@@ -1,8 +1,9 @@
 // Is the generated inner module seed-specific?
 // For a few blocks, compare: interpreted hashwxExec vs compiled-with-reused-inner
 // vs compiled-with-inner-recompiled-after-each-make.
-import { pathToFileURL } from "node:url";
-const CORE = process.env.CAP_CORE || "../cap/standalone/node_modules/capjs-core/src/hashwx.js";
+import { fileURLToPath, pathToFileURL } from "node:url";
+const CORE = process.env.CAP_CORE ||
+  fileURLToPath(new URL("../cap/standalone/node_modules/capjs-core/src/hashwx.js", import.meta.url));
 const core = await import(pathToFileURL(CORE).href);
 const ex = (await core.hashwxReady()).exports;
 const chal = new Uint8Array(32).fill(7);

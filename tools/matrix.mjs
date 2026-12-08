@@ -6,11 +6,16 @@
 // Each preset gets a FRESH key, so presets can't leak config into each other.
 
 import { writeFileSync, appendFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { adminAuth, api, getToken } from "./cap-lib.mjs";
 
 const phase = process.argv[2] || "A";
-const base = process.argv[3] || "http://127.0.0.1:3010";
-const ADMIN = process.env.ADMIN_KEY || "change-me-local-lab-key";
+const base = process.argv[3] || process.env.CAP_BASE || "http://127.0.0.1:3010";
+const ADMIN = process.env.ADMIN_KEY;
+if (!ADMIN) {
+  console.error("set ADMIN_KEY to your instance admin key");
+  process.exit(1);
+}
 
 const PRESETS = {
   A: [
@@ -68,31 +73,28 @@ if (!presets) {
 
 const auth = await adminAuth(base, ADMIN);
 const call = api(base, auth);
-const outFile = new URL(`./matrix-${phase}.json`, import.meta.url).pathname;
-writeFileSync(outFile, "[]");
+// JSONL: one row per preset, appended as each preset finishes so a crash
+// mid-matrix keeps the rows already measured.
+const outFile = fileURLToPath(new URL(`./matrix-${phase}.jsonl`, import.meta.url));
+writeFileSync(outFile, "");
 
 const rows = [];
 for (const p of presets) {
   const created = await call("POST", "/server/keys", { name: p.id });
-  if (created.status !== 200) {
+  if (created.status !== 200 && created.status !== 201) {
     console.log(`${p.id}: key create failed ${created.status}`);
     continue;
   }
   const { siteKey, secretKey } = created.data;
 
   // difficulty / challengeCount / ratelimit are only settable through the config route
-  const patch = await call("PUT", `/server/keys/${siteKey}/config`, {
-    protocol: p.protocol,
-    hashwxDifficulty: p.hashwxDifficulty,
-    difficulty: p.difficulty,
-    challengeCount: p.challengeCount,
-    rsw: p.rsw,
-    rswT: p.rswT,
-    instrumentation: p.instrumentation,
-    blockAutomatedBrowsers: p.blockAutomatedBrowsers,
-    ratelimitMax: p.ratelimitMax,
-    ratelimitDuration: p.ratelimitDuration,
-  });
+  const patchBody = Object.fromEntries(
+    ["protocol", "hashwxDifficulty", "difficulty", "challengeCount", "rsw", "rswT",
+     "instrumentation", "blockAutomatedBrowsers", "ratelimitMax", "ratelimitDuration"]
+      .filter((k) => p[k] !== undefined)
+      .map((k) => [k, p[k]]),
+  );
+  const patch = await call("PUT", `/server/keys/${siteKey}/config`, patchBody);
   if (patch.status !== 200) {
     console.log(`${p.id}: config failed ${patch.status} ${JSON.stringify(patch.data)}`);
     continue;
@@ -100,7 +102,13 @@ for (const p of presets) {
 
   const attempts = [];
   for (let i = 0; i < (p.rounds || 2); i++) {
-    const r = await getToken(base, siteKey, { secretKey, budgetMs: p.budgetMs ?? 60_000 });
+    let r;
+    try {
+      r = await getToken(base, siteKey, { secretKey, budgetMs: p.budgetMs ?? 60_000 });
+    } catch (e) {
+      // one network blip must not abort the whole matrix
+      r = { ok: false, stage: "network", status: 0, ms: null, data: String(e?.message || e) };
+    }
     attempts.push({
       ok: r.ok,
       status: r.status,
@@ -117,7 +125,7 @@ for (const p of presets) {
       `  ${p.id} #${i + 1}: ${a.ok ? "PASS" : "FAIL " + (a.error || a.stage)} ` +
         `${a.ms ?? "-"}ms hashes=${(a.hashes || []).reduce((x, y) => x + (y || 0), 0)}\n`,
     );
-    if (!a.ok && (a.status === 429 || a.status === 403)) break; // limit reached / blocked
+    if (!a.ok && a.status === 429) break; // rate limit reached; later rounds only re-hit it
   }
 
   const okCount = attempts.filter((a) => a.ok).length;
@@ -126,7 +134,7 @@ for (const p of presets) {
   rows.push({
     preset: p.id,
     siteKey,
-    secretKey,
+    // secretKey deliberately not recorded: this file is a measurement log
     config: p,
     attempts,
     pass: `${okCount}/${attempts.length}`,
@@ -137,7 +145,7 @@ for (const p of presets) {
       const total = hashes.reduce((a, b) => a + (b || 0), 0);
       return ms ? Math.round((total / ms) * 1000) : null;
     })(),
-    lastError: attempts.find((a) => !a.ok)?.error ?? null,
+    lastError: attempts.filter((a) => !a.ok).at(-1)?.error ?? null,
   });
   appendFileSync(outFile, JSON.stringify(rows.at(-1)) + "\n");
 }

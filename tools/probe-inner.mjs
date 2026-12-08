@@ -1,13 +1,14 @@
 // Pinpoint where the compiled path dies: one call at a time, with logging.
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const CORE = process.env.CAP_CORE || "../cap/standalone/node_modules/capjs-core/src/hashwx.js";
+const CORE = process.env.CAP_CORE ||
+  fileURLToPath(new URL("../cap/standalone/node_modules/capjs-core/src/hashwx.js", import.meta.url));
 const core = await import(pathToFileURL(CORE).href);
 const st = await core.hashwxReady();
 const ex = st.exports;
 
 const ctx2 = ex.hashwx_alloc(1);
-const seedPtr = st.seedPtr;
+const seedPtr = ex.hashwx_seed(ctx2);
 const chal = new Uint8Array(32).fill(7);
 new Uint8Array(ex.memory.buffer, seedPtr, 32).set(core.hashwxSeed(chal, 0n));
 ex.hashwx_make(ctx2, seedPtr);
@@ -37,5 +38,11 @@ try {
 } catch (e) {
   console.log("inner call threw:", e.message);
 }
-console.log("exec_final:", ex.hashwx_exec_final(ctx2));
-console.log("interpreted hashwx_exec(ctx2, 7):", ex.hashwx_exec(ctx2, 7n));
+console.log("exec_final:", BigInt.asUintN(64, ex.hashwx_exec_final(ctx2)).toString());
+// interpreted comparison needs its own alloc(0) ctx; calling hashwx_exec on
+// the compiled ctx mixes modes and returns garbage
+const iCtx = ex.hashwx_alloc(0);
+const iSeedPtr = ex.hashwx_seed(iCtx);
+new Uint8Array(ex.memory.buffer, iSeedPtr, 32).set(core.hashwxSeed(chal, 0n));
+ex.hashwx_make(iCtx, iSeedPtr);
+console.log("interpreted hashwx_exec(iCtx, 7):", BigInt.asUintN(64, ex.hashwx_exec(iCtx, 7n)).toString());
