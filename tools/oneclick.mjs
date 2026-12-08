@@ -5,228 +5,207 @@
 //
 // Does the whole chain: proof-of-work, the instrumentation program (executed in a
 // Node mini-browser), redeem, and optionally siteverify. No browser involved.
+//
+// hashwx solving defaults to the shared-queue compiled kernel
+// (tools/solve-fast.mjs). SOLVER=pool selects the older one-worker-per-chunk
+// interpreted path from cap-lib.mjs.
 
-import { Worker } from "node:worker_threads";
 import { pathToFileURL } from "node:url";
 import { runInstrumentation } from "./mini-browser.mjs";
+import {
+  adminAuth, api, fetchJson, format1Challenges, solveList, trimBase,
+} from "./cap-lib.mjs";
+import { closePool, solveHashwxShared } from "./solve-fast.mjs";
+
+export { format1Challenges };
 
 const argv = process.argv.slice(2);
 const arg = (name, def) => {
   const i = argv.indexOf(`--${name}`);
-  return i >= 0 ? argv[i + 1] : def;
+  if (i < 0) return def;
+  const v = argv[i + 1];
+  if (v === undefined || v.startsWith("--")) throw new Error(`--${name} needs a value`);
+  return v;
 };
-const has = (name) => argv.includes(`--${name}`);
-
-const BASE = arg("base", "http://127.0.0.1:3010");
-const CORE =
-  process.env.CAP_CORE ||
-  new URL("../cap/standalone/node_modules/capjs-core/src/hashwx.js", import.meta.url).pathname;
 
 function log(...a) { console.log(...a); }
 
 // ---- optional: create a site key with the strictest preset ----
-async function createKey(adminKey, preset) {
+async function createKey(base, adminKey, preset) {
+  if (preset !== "strict" && preset !== "default") {
+    throw new Error(`unknown preset ${preset} (want strict|default)`);
+  }
   const cfg = preset === "strict"
     ? { name: "oneclick-strict", protocol: "hashwx", hashwxDifficulty: 1000000, instrumentation: true, blockAutomatedBrowsers: true }
     : { name: "oneclick", protocol: "hashwx", hashwxDifficulty: 1000000 };
-  const login = await (await fetch(`${BASE}/auth/login`, {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ admin_key: adminKey }),
-  })).json();
-  if (!login.success) throw new Error("admin login failed");
-  const tok = "Bearer " + Buffer.from(JSON.stringify({ token: login.session_token, hash: login.hashed_token })).toString("base64");
-  const key = await (await fetch(`${BASE}/server/keys`, {
-    method: "POST", headers: { "content-type": "application/json", authorization: tok },
-    body: JSON.stringify(cfg),
-  })).json();
-  if (!key.siteKey) throw new Error("key creation failed: " + JSON.stringify(key).slice(0, 120));
-  return key;
-}
-
-// ---- format 1: salt/target derived from the signed token itself ----
-function fnv1a(str) {
-  let h = 2166136261;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h += (h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24);
+  const auth = await adminAuth(base, adminKey);
+  const call = api(base, auth);
+  const created = await call("POST", "/server/keys", cfg);
+  if (!created.data?.siteKey) {
+    throw new Error(`key creation failed (HTTP ${created.status}): ${JSON.stringify(created.data).slice(0, 120)}`);
   }
-  return h >>> 0;
-}
-function fnv1aResume(state, str) {
-  let h = state;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h += (h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24);
+  // Some fields are only honoured on the config route; PUT the same config so
+  // the preset is actually applied instead of silently falling back to defaults.
+  const { name, ...patch } = cfg;
+  const patched = await call("PUT", `/server/keys/${created.data.siteKey}/config`, patch);
+  if (patched.status !== 200) {
+    await call("DELETE", `/server/keys/${created.data.siteKey}`).catch(() => {});
+    throw new Error(`key config failed (HTTP ${patched.status}) for ${created.data.siteKey}: ${JSON.stringify(patched.data).slice(0, 120)}`);
   }
-  return h >>> 0;
-}
-function prngFromHash(initialHash, length) {
-  let state = initialHash, out = "";
-  while (out.length < length) {
-    state ^= state << 13; state ^= state >>> 17; state ^= state << 5; state >>>= 0;
-    out += state.toString(16).padStart(8, "0");
-  }
-  return out.substring(0, length);
-}
-export function format1Challenges(token, { c, s, d }) {
-  const f = fnv1a(token), out = [];
-  for (let i = 0; i < c; i++) {
-    const ss = fnv1aResume(f, String(i + 1));
-    out.push({
-      salt: prngFromHash(ss, s),
-      target: prngFromHash(fnv1aResume(ss, "d"), d),
-    });
-  }
-  return out;
-}
-
-// ---- proof of work ----
-const WORKER = `
-import { parentPort, workerData } from "node:worker_threads";
-import { pathToFileURL } from "node:url";
-const core = await import(pathToFileURL(${JSON.stringify(CORE)}).href);
-if (workerData.salt !== undefined) {
-  const { createHash } = await import("node:crypto");
-  const h = (s) => createHash("sha256").update(s).digest("hex");
-  const t0 = Date.now();
-  for (let n = 0; ; n++) {
-    if (Date.now() - t0 > (workerData.budgetMs || 600000)) { parentPort.postMessage({ timeout: true }); process.exit(0); }
-    if (h(workerData.salt + n).startsWith(workerData.target)) {
-      parentPort.postMessage({ nonce: n, hashes: n + 1 });
-      process.exit(0);
-    }
-  }
-}
-const state = await core.hashwxReady();
-const { c, d, n } = workerData;
-const ch = new Uint8Array(core.HASHWX_CHALLENGE_SIZE);
-for (let i = 0; i < 32; i++) ch[i] = parseInt(c.slice(i * 2, i * 2 + 2), 16);
-const target = core.hashwxTarget(d), w = BigInt(n);
-let hashes = 0;
-for (let block = 0n; ; block++) {
-  const seed = core.hashwxSeed(ch, block), base = block * w;
-  for (let k = 0n; k < w; k++) {
-    hashes++;
-    if (core.hashwxHash(state, seed, base + k) <= target) { parentPort.postMessage({ nonce: (base + k).toString(), hashes }); process.exit(0); }
-  }
-}
-`;
-
-function solve(payload, budgetMs = 180000) {
-  const src = new URL(`data:text/javascript,${encodeURIComponent(WORKER)}`);
-  return new Promise((resolve, reject) => {
-    const w = new Worker(src, { workerData: payload });
-    const t = setTimeout(() => { w.terminate(); reject(new Error("pow timeout")); }, budgetMs);
-    w.once("message", (r) => { clearTimeout(t); resolve(r); });
-    w.once("error", reject);
-  });
+  return created.data;
 }
 
 // ---- the whole pipeline ----
-export async function getToken(base, siteKey, { secretKey, budgetMs, apiPrefix } = {}) {
+export async function getToken(base, siteKey, { secretKey, budgetMs = 180000, apiPrefix } = {}) {
   const t0 = Date.now();
-  const api = apiPrefix ? `${base}${apiPrefix}` : `${base}/${siteKey}`;
-  const ch = await (await fetch(`${api}/challenge`, { method: "POST" })).json();
-  if (!ch.token) {
+  const root = trimBase(base);
+  const apiRoot = apiPrefix ? `${root}${apiPrefix.startsWith("/") ? apiPrefix : `/${apiPrefix}`}`.replace(/\/+$/, "") : `${root}/${siteKey}`;
+  const { status: challengeStatus, data: ch } = await fetchJson(`${apiRoot}/challenge`, { method: "POST" });
+  if (!ch?.token) {
     return {
-      ok: false, stage: "challenge", data: ch, hashes: [], hasInstrumentation: false,
-      instrProduced: false, instrError: null, status: 0, ms: Date.now() - t0,
+      ok: false, stage: "challenge", status: challengeStatus, data: ch, hashes: [],
+      hasInstrumentation: false, instrProduced: false, instrError: null,
+      ms: Date.now() - t0, protos: [],
     };
   }
+
+  const finish = async (solutions, extra) => {
+    const { status, data: res } = await fetchJson(`${apiRoot}/redeem`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: ch.token, solutions }),
+    });
+    const out = {
+      ok: status === 200 && res?.success === true,
+      stage: "redeem",
+      ms: Date.now() - t0,
+      status,
+      token: res?.token,
+      data: res,
+      ...extra,
+    };
+    if (out.ok && secretKey) {
+      const sv = await fetchJson(`${apiRoot}/siteverify`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ secret: secretKey, response: res.token }),
+      });
+      out.siteverify = sv.data;
+    }
+    return out;
+  };
 
   // ---- format 1 (classic sha256-pow): everything derives from the token ----
-  if (!ch.format && ch.challenge) {
+  const isFormat2 = ch.format === 2 || Array.isArray(ch.challenges);
+  if (!isFormat2) {
+    if (!ch.challenge || typeof ch.challenge !== "object") {
+      return {
+        ok: false, stage: "challenge-shape", status: challengeStatus, data: ch, hashes: [],
+        hasInstrumentation: false, instrProduced: false, instrError: null,
+        ms: Date.now() - t0, protos: [],
+      };
+    }
     const list = format1Challenges(ch.token, ch.challenge);
-    const os = await import("node:os");
-    const cpus = os.availableParallelism?.() || os.cpus()?.length || 1;
-    const workers = Math.max(1, Math.min(cpus, list.length));
-    const chunks = Array.from({ length: workers }, () => []);
-    list.forEach((x, i) => chunks[i % workers].push([i, x]));
-    const done = await Promise.all(chunks.map((ck) =>
-      Promise.all(ck.map(([, x]) => new Promise((res, rej) => {
-        const w = new Worker(new URL(`data:text/javascript,${encodeURIComponent(WORKER)}`), { workerData: { ...x, budgetMs } });
-        const t = setTimeout(() => { w.terminate(); rej(new Error("timeout")); }, budgetMs ?? 600000);
-        w.once("message", (r) => { clearTimeout(t); res(r); });
-        w.once("error", rej);
-      }))).then((r) => ({ ck, r }))));
-    const solved1 = new Array(list.length);
-    for (const { ck, r } of done) ck.forEach(([i], k) => { solved1[i] = r[k]; });
-    const rr1 = await fetch(`${api}/redeem`, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ token: ch.token, solutions: solved1.map((s) => s.nonce) }),
-    });
-    const res1 = await rr1.json().catch(() => null);
-    return {
-      ok: rr1.status === 200 && res1?.success === true, ms: Date.now() - t0,
-      format: 1, hashes: solved1.map((s) => s.hashes),
+    const parts = await solveList(
+      list.map((x) => ({ protocol: "sha256-pow", payload: x })),
+      budgetMs,
+    );
+    if (parts.some((p) => p?.timeout)) {
+      return {
+        ok: false, stage: "solve-timeout", status: 0, hashes: parts.map((p) => p?.hashes ?? null),
+        hasInstrumentation: false, instrProduced: false, instrError: null,
+        ms: Date.now() - t0, protos: ["sha256-pow"], format: 1,
+      };
+    }
+    return finish(parts.map((p) => p.nonce), {
+      format: 1,
+      hashes: parts.map((p) => p.hashes),
       hasInstrumentation: false, instrProduced: false, instrError: null,
-      status: rr1.status, token: res1?.token, data: res1,
+      protos: ["sha256-pow"],
       proto: `sha256-pow c=${ch.challenge.c} d=${ch.challenge.d} s=${ch.challenge.s}`,
+    });
+  }
+
+  if (!Array.isArray(ch.challenges) || ch.challenges.some((c) => !c || typeof c.protocol !== "string")) {
+    return {
+      ok: false, stage: "challenge-shape", status: challengeStatus, data: ch, hashes: [],
+      hasInstrumentation: false, instrProduced: false, instrError: null,
+      ms: Date.now() - t0, protos: [],
+    };
+  }
+  const protos = ch.challenges.map((c) => c.protocol);
+  const unknown = protos.find((p) => !["hashwx", "sha256-pow", "rsw", "instrumentation"].includes(p));
+  if (unknown !== undefined) {
+    return {
+      ok: false, stage: "unsupported-protocol", protocol: unknown, status: 0, hashes: [],
+      hasInstrumentation: protos.includes("instrumentation"),
+      instrProduced: false, instrError: null, ms: Date.now() - t0, protos, format: 2,
     };
   }
 
-  const instrEntry = ch.challenges.find((c) => c.protocol === "instrumentation");
-  const pow = ch.challenges.filter((c) => c.protocol === "hashwx");
-
-  let solved = [];
-  if (pow.length) {
-    const os = await import("node:os");
-    const cpus = os.availableParallelism?.() || os.cpus()?.length || 1;
-    const workers = Math.max(1, Math.min(cpus, pow.length));
-    const chunks = Array.from({ length: workers }, () => []);
-    pow.forEach((c, i) => chunks[i % workers].push([i, c]));
-    // keep original indexes: a plain flat() scrambles order when workers < count
-    const done = await Promise.all(chunks.map((ck) =>
-      Promise.all(ck.map(([, c]) => solve(c.payload, budgetMs))).then((r) => ({ ck, r }))));
-    solved = new Array(pow.length);
-    for (const { ck, r } of done) ck.forEach(([i], k) => { solved[i] = r[k]; });
+  // ---- proof of work ----
+  let parts;
+  if (process.env.SOLVER === "pool") {
+    parts = await solveList(ch.challenges, budgetMs);
+  } else {
+    // shared-queue compiled kernel for hashwx; cap-lib for the rest
+    const shared = await solveHashwxShared(ch.challenges, { budgetMs });
+    const rest = ch.challenges
+      .map((c, i) => [i, c])
+      .filter(([, c]) => c.protocol === "sha256-pow" || c.protocol === "rsw");
+    const restSolved = await solveList(rest.map(([, c]) => c), budgetMs);
+    parts = ch.challenges.map((c, i) => {
+      if (c.protocol === "hashwx") return shared[i] ?? { timeout: true, hashes: null };
+      if (c.protocol === "instrumentation") return { skipped: "instrumentation" };
+      return restSolved[rest.findIndex(([j]) => j === i)];
+    });
+  }
+  if (parts.some((p) => p?.timeout)) {
+    return {
+      ok: false, stage: "solve-timeout", status: 0,
+      hashes: parts.map((p) => p?.hashes ?? null),
+      hasInstrumentation: protos.includes("instrumentation"),
+      instrProduced: false, instrError: null, ms: Date.now() - t0, protos, format: 2,
+    };
   }
 
-  let instr = null, instrError = null;
+  // ---- instrumentation ----
+  const instrEntry = ch.challenges.find((c) => c.protocol === "instrumentation");
   const blob = ch.instrumentation || instrEntry?.payload?.blob;
+  let instr = null, instrError = null;
   if (blob) {
     try { instr = await runInstrumentation(blob); } catch (e) { instrError = String(e?.message || e); }
   }
 
   const solutions = ch.challenges.map((c, i) => {
-    if (c.protocol === "hashwx") return { nonce: Number(solved[pow.findIndex((p) => p === c)].nonce) };
-    if (c.protocol === "rsw") return {};
+    if (c.protocol === "hashwx" || c.protocol === "sha256-pow") return { nonce: parts[i].nonce };
+    if (c.protocol === "rsw") return { y: parts[i].y };
     return instr ? { instr } : {};
   });
 
-  const rr = await fetch(`${api}/redeem`, {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ token: ch.token, solutions }),
-  });
-  const res = await rr.json().catch(() => null);
-  const out = {
-    ok: rr.status === 200 && res?.success === true,
-    ms: Date.now() - t0,
-    hashes: solved.map((s) => s.hashes),
+  return finish(solutions, {
+    format: 2,
+    hashes: parts.map((p) => p?.hashes ?? null),
     hasInstrumentation: !!blob,
     instrProduced: !!instr,
     instrError,
-    status: rr.status,
-    token: res?.token,
-    data: res,
-  };
-  if (out.ok && secretKey) {
-    const sv = await fetch(`${api}/siteverify`, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ secret: secretKey, response: res.token }),
-    });
-    out.siteverify = await sv.json().catch(() => null);
-  }
-  return out;
+    protos,
+  });
 }
 
 // ---- CLI ----
-if (import.meta.url === `file://${process.argv[1]}`) {
+let isMain = false;
+try {
+  const { realpathSync } = await import("node:fs");
+  isMain = !!process.argv[1] &&
+    import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+} catch { /* not the entry point */ }
+if (isMain) {
+  const BASE = arg("base", process.env.CAP_BASE || "http://127.0.0.1:3010");
   let siteKey = arg("site"), secretKey = arg("secret");
   const apiPrefix = arg("api", null);
-  if (!siteKey && !apiPrefix) siteKey = "";
   if (!siteKey && arg("admin")) {
-    const key = await createKey(arg("admin"), arg("create", "strict"));
+    const key = await createKey(BASE, arg("admin"), arg("create", "strict"));
     siteKey = key.siteKey; secretKey = key.secretKey;
     log(`created ${arg("create", "strict")} key: ${siteKey}`);
   }
@@ -236,8 +215,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   }
 
   const rounds = Number(arg("rounds", "1"));
+  if (!Number.isSafeInteger(rounds) || rounds < 1) {
+    console.error(`--rounds must be a positive integer, got ${arg("rounds", "1")}`);
+    process.exit(1);
+  }
   let pass = 0;
-  const times = [];
+  const okTimes = [];
   for (let i = 1; i <= rounds; i++) {
     // a network blip on redeem burns the challenge nonce, so retry the WHOLE cycle
     let r = null;
@@ -250,23 +233,25 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       }
     }
     if (!r) { log(`#${i} gave up after 3 attempts`); continue; }
-    times.push(r.ms);
-    if (r.ok) pass++;
+    if (r.ok) { pass++; okTimes.push(r.ms); }
+    const hashes = (r.hashes || []).filter((h) => h !== null && h !== undefined);
     const bits = [
       r.proto ? `pow:${r.proto}` : "",
       r.stage === "challenge" ? `challenge REJECTED: ${JSON.stringify(r.data).slice(0, 70)}`
         : r.hasInstrumentation ? `instr:${r.instrProduced ? "executed" : "MISSING"}${r.instrError ? " (" + r.instrError + ")" : ""}` : "instr:not-required",
-      `pow:${r.hashes.filter(Boolean).length ? r.hashes.join("+") + " hashes" : "-"}`,
-      `redeem:${r.status}${r.ok ? " OK" : " " + JSON.stringify(r.data).slice(0, 60)}`,
+      `pow:${hashes.length ? hashes.join("+") + " hashes" : "-"}`,
+      r.stage === "redeem" || r.stage === "challenge"
+        ? `redeem:${r.status}${r.ok ? " OK" : " " + JSON.stringify(r.data).slice(0, 60)}`
+        : `stage:${r.stage}`,
       r.siteverify ? `siteverify:${JSON.stringify(r.siteverify)}` : "",
     ];
     log(`#${i} ${r.ms}ms  ${bits.filter(Boolean).join("  ")}`);
   }
-  const ok = times.filter((_, i) => i < pass);
   log(`\n${pass}/${rounds} tokens minted without a browser`);
-  if (ok.length) {
-    const avg = Math.round(ok.reduce((a, b) => a + b, 0) / ok.length);
+  if (okTimes.length) {
+    const avg = Math.round(okTimes.reduce((a, b) => a + b, 0) / okTimes.length);
     log(`avg ${avg}ms/token  (${(3600000 / avg).toFixed(0)} tokens/hour, single process)`);
   }
+  await closePool();
   process.exit(pass === rounds ? 0 : 1);
 }

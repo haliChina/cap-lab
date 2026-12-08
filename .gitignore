@@ -1,8 +1,9 @@
 cap/
 node_modules/
 matrix-*.json
+matrix-*.jsonl
 *.log
 __pycache__/
 *.pyc
-feedback/results.jsonl
-feedback/target.json
+tools/feedback/results.jsonl
+tools/feedback/target.json

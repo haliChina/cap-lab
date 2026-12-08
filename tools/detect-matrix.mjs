@@ -1,8 +1,12 @@
 // Feed four probe vectors through Cap's own detectAutomation().
 // The vector is CLIENT-supplied JSON — this is what the server actually sees.
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const CORE = process.env.CAP_CORE || "../cap/standalone/node_modules/capjs-core/src/detect.js";
+// CAP_CORE points at hashwx.js everywhere else in this repo; derive detect.js
+// from it instead of giving the same variable a second meaning.
+const CORE = process.env.CAP_CORE
+  ? process.env.CAP_CORE.replace(/hashwx\.js$/, "detect.js")
+  : fileURLToPath(new URL("../cap/standalone/node_modules/capjs-core/src/detect.js", import.meta.url));
 const { detectAutomation } = await import(pathToFileURL(CORE).href);
 
 const FONT_STACKS = 18;

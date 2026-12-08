@@ -1,9 +1,11 @@
-// What does the hashwx wasm actually export? The widget worker calls
-// n_exec_begin / n_module / n_registers / n_exec_final and then runs a
-// runtime-compiled inner module — that looks like a bulk path we are not using.
+// What does the hashwx wasm actually export? The widget worker calls the
+// hashwx_* compiled-mode interface and then runs a runtime-compiled inner
+// module; this lists what is really there.
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
-const VENDOR = process.env.HASHWX_WASM || "../cap/core/vendor/hashwx.wasm";
+const VENDOR = process.env.HASHWX_WASM ||
+  fileURLToPath(new URL("../cap/core/vendor/hashwx.wasm", import.meta.url));
 const bytes = readFileSync(VENDOR);
 console.log("hashwx.wasm size:", bytes.length, "bytes");
 
@@ -18,9 +20,9 @@ for (const e of exports) console.log(`  ${e.name} : ${e.kind}`);
 const names = exports.map((e) => e.name);
 console.log("\nbulk-interface check:");
 for (const h of [
-  "n_exec_begin", "n_exec_final", "n_module", "n_module_size",
-  "n_registers", "n_memory", "n_alloc", "n_seed",
   "hashwx_exec", "hashwx_make", "hashwx_alloc", "hashwx_seed",
+  "hashwx_exec_begin", "hashwx_exec_final", "hashwx_module", "hashwx_module_size",
+  "hashwx_registers", "hashwx_memory",
 ]) {
   console.log(`  ${names.includes(h) ? "PRESENT" : "absent "}  ${h}`);
 }

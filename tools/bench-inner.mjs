@@ -2,10 +2,11 @@
 //   a) per-nonce make (Cap's own hashwxHash path)
 //   b) make once per block, asUintN on every result, BigInt nonce
 //   c) make once per block, signed compare, Number nonce (fewer allocations)
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomBytes } from "node:crypto";
 
-const CORE = process.env.CAP_CORE || "../cap/standalone/node_modules/capjs-core/src/hashwx.js";
+const CORE = process.env.CAP_CORE ||
+  fileURLToPath(new URL("../cap/standalone/node_modules/capjs-core/src/hashwx.js", import.meta.url));
 const core = await import(pathToFileURL(CORE).href);
 const state = await core.hashwxReady();
 const { exports, ctx, seedPtr } = state;
@@ -26,12 +27,13 @@ function bench(label, fn, ms = 4000) {
 
 bench("a) core.hashwxHash (make/nonce)", (budget) => {
   const t0 = Date.now();
-  let n = 0;
+  let n = 0, hits = 0;
   for (let block = 0; Date.now() - t0 < budget; block++) {
     const seed = seedFor(block);
     for (let k = 0; k < N; k++) {
       n++;
-      if (core.hashwxHash(state, seed, BigInt(block) * BigInt(N) + BigInt(k)) <= lim) return n;
+      if (core.hashwxHash(state, seed, BigInt(block) * BigInt(N) + BigInt(k)) <= lim) hits++;
+      if ((n & 0x1fff) === 0 && Date.now() - t0 >= budget) return n;
     }
   }
   return n;
@@ -39,7 +41,7 @@ bench("a) core.hashwxHash (make/nonce)", (budget) => {
 
 bench("b) make/block + asUintN", (budget) => {
   const t0 = Date.now();
-  let n = 0;
+  let n = 0, hits = 0;
   for (let block = 0; Date.now() - t0 < budget; block++) {
     new Uint8Array(exports.memory.buffer, seedPtr, 32).set(seedFor(block));
     exports.hashwx_make(ctx, seedPtr);
@@ -47,13 +49,15 @@ bench("b) make/block + asUintN", (budget) => {
     for (let k = 0; k < N; k++) {
       n++;
       const h = BigInt.asUintN(64, exports.hashwx_exec(ctx, BigInt.asUintN(64, base + BigInt(k))));
-      if (h <= lim) return n;
+      if (h <= lim) hits++;
+      if ((n & 0x1fff) === 0 && Date.now() - t0 >= budget) return n;
     }
   }
   return n;
 });
 
-bench("c) make/block + signed + Number", (budget) => {
+try {
+  bench("c) make/block + signed + Number", (budget) => {
   const t0 = Date.now();
   let n = 0;
   for (let block = 0; Date.now() - t0 < budget; block++) {
@@ -67,4 +71,8 @@ bench("c) make/block + signed + Number", (budget) => {
     }
   }
   return n;
-});
+  });
+} catch (e) {
+  // expected: wasm i64 parameters reject Number nonces in JS
+  console.log(`${"c) make/block + signed + Number".padEnd(36)} ${e.constructor.name}: ${e.message}`);
+}

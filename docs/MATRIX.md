@@ -1,11 +1,11 @@
 # 预设矩阵：多协议 × 多难度下的实测
 
-环境：ARM64 容器，Node 22，`os.availableParallelism()` = 8，每个 challenge 一个 worker。
+环境：ARM64 容器，Node 22，`os.availableParallelism()` = 8，挑战分片到 worker 线程并行求解。
 全部在本地自托管实例上跑，challenge → 解 → redeem → siteverify 全链路。
 
 ## Phase A — hashwx（format 2，默认协议）
 
-每个 token = 4 个 hashwx 挑战，每个期望命中 `hashwxDifficulty / 4` 次。
+每个 token = 4 个 hashwx 挑战，每个期望需要 `hashwxDifficulty / 4` 次哈希才命中一次。
 
 | 难度 | 结果 | 平均耗时 | 平均哈希数 |
 |---|---|---|---|
@@ -15,9 +15,10 @@
 | 2M | 1/1 通过 | 28.4 s | 164 万 |
 | 5M（上限） | 1/1 通过 | 85.1 s | 511 万 |
 
-吞吐稳定在 4–6 万次 wasm hash / 秒 / 线程，耗时与难度线性。
+耗时与难度大致线性。按表内数字算，1M 档聚合吞吐约 10.7 万次哈希/秒
+（168 万 / 15.6 s，4 个 worker 平均约 2.7 万/秒/worker）；小样本下单轮哈希数方差很大。
 
-## Phase B — sha256-pow（format 1）
+## Phase B — sha256-pow
 
 `difficulty` 是十六进制位数（4 bit/位），`challengeCount` 是挑战个数，代价 ≈ `c × 16^d`。
 
